@@ -778,16 +778,15 @@ def fp8_fp4_mqa_logits(
     from vllm.utils import sm80_indexer
 
     if sm80_indexer.sm80_fallback():
-        from vllm.v1.attention.ops.mqa_logits_triton import fp8_mqa_logits_triton
+        from vllm.utils import mqa_logits_torch as torch_mqa_logits
 
-        return fp8_mqa_logits_triton(
-            q[0],
+        return torch_mqa_logits.fp8_mqa_logits(
+            q,
             kv,
             weights,
             cu_seqlen_ks,
             cu_seqlen_ke,
-            clean_logits=False,
-            max_seqlen_k=max_seqlen_k,
+            max_seqlen_k,
             logits_dtype=logits_dtype,
         )
     _lazy_init()
@@ -851,12 +850,8 @@ def get_paged_mqa_logits_metadata(
     from vllm.utils import sm80_indexer
 
     if sm80_indexer.sm80_fallback():
-        return sm80_indexer.paged_metadata(
-            context_lens,
-            block_size,
-            _paged_mqa_logits_schedule_slots(num_sms, next_n),
-            indices,
-        )
+        # sm_80 patch: the torch MQA logits schedule nothing.
+        return torch.zeros((1, 2), dtype=torch.int32, device=context_lens.device)
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
         return _missing()
@@ -913,34 +908,17 @@ def fp8_fp4_paged_mqa_logits(
     from vllm.utils import sm80_indexer
 
     if sm80_indexer.sm80_fallback():
-        # An FP8 indexer cache (uint8, `head_dim + 4` per row) goes to the
-        # Triton kernel from upstream PR #38476, which handles the block's
-        # keys-then-scales layout. A BF16 cache has no per-row scales and the
-        # torch path below takes it, exact against the reference at any context.
-        if kv_cache.dtype == torch.uint8 and indices is None:
-            from vllm.v1.attention.ops.mqa_logits_triton import (
-                fp8_paged_mqa_logits_triton,
-            )
+        from vllm.utils import mqa_logits_torch as torch_mqa_logits
 
-            return fp8_paged_mqa_logits_triton(
-                q[0],
-                kv_cache,
-                weights,
-                context_lens,
-                block_tables,
-                max_model_len,
-                clean_logits=False,
-            ).to(logits_dtype)
-        return sm80_indexer.paged_mqa_logits(
+        return torch_mqa_logits.fp8_paged_mqa_logits(
             q,
             kv_cache,
             weights,
             context_lens,
             block_tables,
-            schedule_metadata,
             max_model_len,
-            logits_dtype,
-            indices,
+            logits_dtype=logits_dtype,
+            indices=indices,
         )
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:

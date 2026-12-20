@@ -29,6 +29,10 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
+from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
+    f32_to_e4m3_bits,
+    sm80_fp8_fallback,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
@@ -129,6 +133,7 @@ def _fused_indexer_q_quant_scale_kernel(
     CLEAR_TOPK: tl.constexpr,
     TOPK_TOKENS: tl.constexpr,
     TOPK_CLEAR_BLOCK_SIZE: tl.constexpr,
+    SM80: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -144,9 +149,13 @@ def _fused_indexer_q_quant_scale_kernel(
         q_scale, quant_scale = _ue8m0_scale_from_amax(
             tl.max(tl.abs(vals)), amax_floor, FP8_MAX
         )
-        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
-            q_fp8_ptr.dtype.element_ty
-        )
+        clamped = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX)
+        if SM80:
+            # Triton has no fp8e4nv below SM 8.9; this is bit-exact against
+            # the hardware conversion and stores into a uint8 view.
+            quant = f32_to_e4m3_bits(clamped)
+        else:
+            quant = clamped.to(q_fp8_ptr.dtype.element_ty)
         tl.store(out_base + offsets, quant, mask=mask)
         weight = tl.load(weights_ptr + token * weights_s0 + head).to(tl.float32)
         tl.store(
@@ -216,7 +225,7 @@ def _mistral5_indexer_q_quant_scale(
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8,
+        q_fp8.view(torch.uint8) if sm80_fp8_fallback() else q_fp8,
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -230,6 +239,7 @@ def _mistral5_indexer_q_quant_scale(
         HEAD_BLOCK_SIZE=triton.next_power_of_2(head_dim),
         FP8_MIN=float(fp8_min),
         FP8_MAX=float(fp8_max),
+        SM80=sm80_fp8_fallback(),
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
@@ -272,13 +282,18 @@ def _fp8_quant_and_cache_write(
     MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SM80: tl.constexpr = False,
 ) -> None:
     vals = vals.to(tl.float32)
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    clamped = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX)
+    if SM80:
+        k_fp8 = f32_to_e4m3_bits(clamped)
+    else:
+        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+        k_fp8 = clamped.to(fp8_dtype)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -315,6 +330,7 @@ def _fused_indexer_k_norm_cache_kernel(
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    SM80: tl.constexpr = False,
 ) -> None:
     tok_idx = tl.program_id(0).to(tl.int64)
     slot_idx = tl.load(
@@ -358,6 +374,7 @@ def _fused_indexer_k_norm_cache_kernel(
         INDEXER_CACHE_MX_SCALE,
         FP8_MAX,
         USE_FNUZ,
+        SM80,
     )
 
 
@@ -392,7 +409,7 @@ def _mistral5_indexer_k_norm_cache_write(
     use_mx_scale = mqa_logits_use_mx_scales()
     cache_fp8_ptr = (
         indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
+        if indexer_k_cache.dtype == torch.uint8 and not sm80_fp8_fallback()
         else indexer_k_cache
     )
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
@@ -416,6 +433,7 @@ def _mistral5_indexer_k_norm_cache_write(
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
         FP8_MAX=float(get_fp8_min_max()[1]),
         USE_FNUZ=current_platform.is_fp8_fnuz(),
+        SM80=sm80_fp8_fallback(),
         num_warps=1,
     )
 

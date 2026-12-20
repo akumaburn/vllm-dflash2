@@ -1579,10 +1579,20 @@ class SparseAttnIndexer(CustomOp):
             )
 
             pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
-            _PACK_SEQ_TRITON_KERNEL.register_warmup(
-                dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+            # SM 8.0 has no fp8e4nv in Triton, so an FP8 pack kernel cannot be
+            # compiled there at all -- warming it aborts startup. The indexer
+            # runs through vllm.utils.sm80_indexer on those cards instead of
+            # this Triton path, so there is nothing to warm.
+            _sm80_no_fp8 = (
+                torch.cuda.is_available()
+                and torch.cuda.get_device_capability() < (8, 9)
+                and pack_dtype != torch.uint8
             )
+            if not _sm80_no_fp8:
+                _PACK_SEQ_TRITON_KERNEL.register_warmup(
+                    dtype=pack_dtype,
+                    pad_value=0 if use_fp4_cache else -float("inf"),
+                )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
             if current_platform.is_rocm():

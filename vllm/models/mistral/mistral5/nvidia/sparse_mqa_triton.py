@@ -19,6 +19,10 @@ import functools
 
 import torch
 
+from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
+    e4m3_bits_to_f32,
+    sm80_fp8_fallback,
+)
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
@@ -140,6 +144,7 @@ def _compute_fp8_tile(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    SM80: tl.constexpr,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
     """Direct FP8 `fp8_ds_mla` sparse MQA loop.
 
@@ -182,16 +187,34 @@ def _compute_fp8_tile(
             (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
         )
 
-        k0 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
-        k1 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
+        if SM80:
+            k0 = e4m3_bits_to_f32(
+                tl.load(
+                    kv_u8_ptr + row_offs[None, :] + offs_g[:, None],
+                    mask=mask_kv[None, :],
+                    other=0,
+                )
+            ).to(q0.dtype)
+        else:
+            k0 = tl.load(
+                kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
+                mask=mask_kv[None, :],
+                other=0.0,
+            ).to(q0.dtype)
+        if SM80:
+            k1 = e4m3_bits_to_f32(
+                tl.load(
+                    kv_u8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
+                    mask=mask_kv[None, :],
+                    other=0,
+                )
+            ).to(q0.dtype)
+        else:
+            k1 = tl.load(
+                kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
+                mask=mask_kv[None, :],
+                other=0.0,
+            ).to(q0.dtype)
         qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
             sm_scale_log2
         )
@@ -199,16 +222,34 @@ def _compute_fp8_tile(
             qk, mask_h, mask_kv, e_max, e_sum
         )
 
-        v0 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
-        ).to(q0.dtype)
-        v1 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
-        ).to(q0.dtype)
+        if SM80:
+            v0 = e4m3_bits_to_f32(
+                tl.load(
+                    kv_u8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
+                    mask=mask_kv[:, None],
+                    other=0,
+                )
+            ).to(q0.dtype)
+        else:
+            v0 = tl.load(
+                kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
+                mask=mask_kv[:, None],
+                other=0.0,
+            ).to(q0.dtype)
+        if SM80:
+            v1 = e4m3_bits_to_f32(
+                tl.load(
+                    kv_u8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
+                    mask=mask_kv[:, None],
+                    other=0,
+                )
+            ).to(q0.dtype)
+        else:
+            v1 = tl.load(
+                kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
+                mask=mask_kv[:, None],
+                other=0.0,
+            ).to(q0.dtype)
         acc0 = acc0 * re_scale[:, None] + tl.dot((p * sv0[None, :]).to(q0.dtype), v0)
         acc1 = acc1 * re_scale[:, None] + tl.dot((p * sv1[None, :]).to(q0.dtype), v1)
 
@@ -419,6 +460,7 @@ def _sparse_mqa_fp8_final_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    SM80: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
 ) -> None:
@@ -450,6 +492,7 @@ def _sparse_mqa_fp8_final_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        SM80=SM80,
     )
 
     has_valid = e_sum > 0.0
@@ -513,6 +556,7 @@ def _sparse_mqa_fp8_split_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    SM80: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
 ) -> None:
@@ -550,6 +594,7 @@ def _sparse_mqa_fp8_split_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        SM80=SM80,
     )
 
     has_valid = e_sum > 0.0
@@ -685,6 +730,7 @@ def _gather_mqa_fp8_rows_kernel(
     out_ptr: tl.tensor,
     out_row_stride: tl.tensor,
     GROUP_SIZE: tl.constexpr,
+    SM80: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     if row >= num_rows:
@@ -701,15 +747,35 @@ def _gather_mqa_fp8_rows_kernel(
             mask=valid,
             other=0.0,
         )
-        vals = tl.load(
-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
+        if SM80:
+            vals = e4m3_bits_to_f32(
+                tl.load(
+                    kv_u8_ptr + src_off + g * GROUP_SIZE + cols,
+                    mask=valid,
+                    other=0,
+                )
+            )
+        else:
+            vals = tl.load(
+                kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
+                mask=valid,
+                other=0.0,
+            ).to(tl.float32)
         tl.store(
             dst_base + g * GROUP_SIZE + cols,
             (vals * scale).to(tl.bfloat16),
         )
+
+
+def _kv_fp8_arg(kv: torch.Tensor) -> torch.Tensor:
+    """The FP8-typed view of an `fp8_ds_mla` cache, or the raw bytes on SM 8.0.
+
+    Triton below SM 8.9 refuses a `*fp8e4nv` pointer parameter outright, before
+    it looks at whether the kernel reads through it, so the SM80 path has to be
+    handed the uint8 view in its place; it reads the bytes through `kv_u8_ptr`
+    and converts them arithmetically.
+    """
+    return kv if sm80_fp8_fallback() else kv.view(torch.float8_e4m3fn)
 
 
 @functools.lru_cache(maxsize=256)
@@ -828,7 +894,7 @@ def _run_sparse_mqa(
         if is_fp8:
             _sparse_mqa_fp8_final_kernel[grid](
                 q,
-                kv.view(torch.float8_e4m3fn),
+                _kv_fp8_arg(kv),
                 kv,
                 indices,
                 topk_len_arg,
@@ -850,6 +916,7 @@ def _run_sparse_mqa(
                 BLOCK_H=block_h,
                 BLOCK_N=_BLOCK_N,
                 GROUP_SIZE=_GROUP_SIZE,
+                SM80=sm80_fp8_fallback(),
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
@@ -895,7 +962,7 @@ def _run_sparse_mqa(
     if is_fp8:
         _sparse_mqa_fp8_split_kernel[split_grid](
             q,
-            kv.view(torch.float8_e4m3fn),
+            _kv_fp8_arg(kv),
             kv,
             indices,
             topk_len_arg,
@@ -920,6 +987,7 @@ def _run_sparse_mqa(
             BLOCK_H=block_h,
             BLOCK_N=_BLOCK_N,
             GROUP_SIZE=_GROUP_SIZE,
+            SM80=sm80_fp8_fallback(),
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
@@ -1068,7 +1136,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
     if num_rows == 0:
         return out
     _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
+        _kv_fp8_arg(kv),
         kv,
         kv.stride(0),
         kv.shape[0],
@@ -1077,6 +1145,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
         out,
         out.stride(0),
         GROUP_SIZE=_GROUP_SIZE,
+        SM80=sm80_fp8_fallback(),
         num_warps=2,
     )
     return out

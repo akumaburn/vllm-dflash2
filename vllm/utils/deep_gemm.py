@@ -775,6 +775,12 @@ def fp8_fp4_mqa_logits(
         zero, and the tail is not cleaned.
 
     """
+    from vllm.utils import sm80_indexer
+
+    if sm80_indexer.sm80_fallback():
+        return sm80_indexer.mqa_logits(
+            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype
+        )
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
@@ -832,10 +838,19 @@ def get_paged_mqa_logits_metadata(
         to schedule work across SMs.
 
     """
+    next_n = context_lens.shape[1] if context_lens.dim() == 2 else 1
+    from vllm.utils import sm80_indexer
+
+    if sm80_indexer.sm80_fallback():
+        return sm80_indexer.paged_metadata(
+            context_lens,
+            block_size,
+            _paged_mqa_logits_schedule_slots(num_sms, next_n),
+            indices,
+        )
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
         return _missing()
-    next_n = context_lens.shape[1] if context_lens.dim() == 2 else 1
     num_slots = _paged_mqa_logits_schedule_slots(num_sms, next_n)
     kwargs = {} if indices is None else {"indices": indices}
     return _get_paged_mqa_logits_metadata_impl(
@@ -886,6 +901,20 @@ def fp8_fp4_paged_mqa_logits(
         row's context length are not cleaned.
 
     """
+    from vllm.utils import sm80_indexer
+
+    if sm80_indexer.sm80_fallback():
+        return sm80_indexer.paged_mqa_logits(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len,
+            logits_dtype,
+            indices,
+        )
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing()

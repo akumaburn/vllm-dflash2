@@ -23,9 +23,17 @@ class Mistral5QuantConfig(QuantizationConfig):
     Linears that checkpoints never quantize are built without a quant config.
     """
 
-    def __init__(self, mxfp8_linears: bool) -> None:
+    def __init__(self, mxfp8_linears: bool, linears_ct: dict | None = None) -> None:
         super().__init__()
         self.mxfp8_linears = mxfp8_linears
+        # INT8/INT4 linears (compressed-tensors schemes); routed experts stay MXFP4
+        self.linears_ct = None
+        if linears_ct:
+            from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+                CompressedTensorsConfig,
+            )
+
+            self.linears_ct = CompressedTensorsConfig.from_config(linears_ct)
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -37,7 +45,8 @@ class Mistral5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        # SM80: MXFP4 experts run on Marlin; the other linears stay BF16 below SM90.
+        return 80
 
     @staticmethod
     def get_config_filenames() -> list[str]:
@@ -45,7 +54,13 @@ class Mistral5QuantConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "Mistral5QuantConfig":
-        return cls(config["mxfp8_linears"])
+        from vllm.platforms import current_platform
+
+        # SM80: MXFP8 linears need SM90+; below that the BF16 weights load as is.
+        return cls(
+            config["mxfp8_linears"] and current_platform.has_device_capability(90),
+            config.get("linears_ct"),
+        )
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -53,6 +68,12 @@ class Mistral5QuantConfig(QuantizationConfig):
         if isinstance(layer, RoutedExperts):
             return Mxfp4MoEMethod(layer.moe_config)
         if isinstance(layer, LinearBase):
+            if self.linears_ct is not None:
+                self.linears_ct.packed_modules_mapping = self.packed_modules_mapping
+                return (
+                    self.linears_ct.get_quant_method(layer, prefix)
+                    or UnquantizedLinearMethod()
+                )
             if self.mxfp8_linears:
                 return build_linear_method(self, "MXFP8", prefix)
             return UnquantizedLinearMethod()

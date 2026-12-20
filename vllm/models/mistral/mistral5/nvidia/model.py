@@ -721,7 +721,11 @@ def prepare_mistral5_weights(
     stored in BF16 next to their `qscale_weight`."""
     mxfp8_layers: set[str] = set()
     for name, module in root.named_modules():
-        if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+        if (
+            isinstance(module, LinearBase)
+            and getattr(getattr(module, "weight", None), "dtype", None)
+            == MXFP8_VALUE_DTYPE
+        ):
             parent, dot, leaf = name.rpartition(".")
             shards = packed_modules_mapping.get(leaf, [leaf])
             mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
@@ -733,6 +737,12 @@ def prepare_mistral5_weights(
             continue
         layer, _, leaf = mapped_name.rpartition(".")
         if layer not in mxfp8_layers:
+            # SM80: a BF16 linear keeps no serving-time FP8 scale.
+            if raw_name.endswith(".qscale_weight") and leaf in (
+                "qscale_weight",
+                "weight_scale",
+            ):
+                continue
             yield mapped_name, tensor
         elif layer not in pending:
             # The loader may reuse the tensor's memory once it yields the next one.

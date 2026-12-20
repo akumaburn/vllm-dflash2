@@ -11,6 +11,10 @@ import math
 
 import torch
 
+from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
+    f32_to_e4m3_bits,
+    sm80_fp8_fallback,
+)
 from vllm.triton_utils import tl, triton
 
 FP8_ROW_BYTES = 528
@@ -32,6 +36,7 @@ def _write_fp8_rows_kernel(
     HEAD_SIZE: tl.constexpr,
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
+    SM80: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
@@ -58,11 +63,14 @@ def _write_fp8_rows_kernel(
                 tl.float32, bitcast=True
             )
             quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
-            tl.store(
-                row + part * HEAD_SIZE + group * GROUP + cols,
-                quant.to(tl.uint8, bitcast=True),
-            )
+            clamped = tl.clamp(x * quant_scale, -448.0, 448.0)
+            if SM80:
+                # Triton has no fp8e4nv below SM 8.9; build the bytes with shifts
+                # and masks instead, to the same nearest-even result.
+                quant_bytes = f32_to_e4m3_bits(clamped)
+            else:
+                quant_bytes = clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            tl.store(row + part * HEAD_SIZE + group * GROUP + cols, quant_bytes)
             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
 
 
@@ -109,5 +117,6 @@ def write_fp8_rows(
         HEAD_SIZE=_HEAD_SIZE,
         GROUP=_GROUP,
         ROW_BYTES=FP8_ROW_BYTES,
+        SM80=sm80_fp8_fallback(),
         num_warps=1,
     )

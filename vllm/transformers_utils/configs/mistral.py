@@ -434,6 +434,7 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
         config["quantization_config"] = {
             "quant_method": "mistral5",
             "mxfp8_linears": bool(quantization),
+            "linears_ct": config.pop("linears_ct", None),
         }
     elif quantization:
         raise ValueError(
@@ -548,6 +549,13 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
             dsa.get("fp8_indexer_q_amax_floor") or 0.0
         )
         config["indexer_ssmax_scaling"] = bool(dsa.get("ssmax_scaling", False))
+        # SM80: no E4M3 below SM89 (Triton there has no fp8e4nv), so the indexer
+        # and its KV cache stay BF16.
+        import torch as _torch
+
+        if _torch.cuda.is_available() and _torch.cuda.get_device_capability() < (8, 9):
+            config["dsa_fp8_indexer"] = False
+            config["dsa_fp8_kv_cache"] = False
         config["index_kv_dtype"] = "fp8" if config["dsa_fp8_indexer"] else "bf16"
         sharing_str = dsa.get("sharing")
         if sharing_str is not None:
@@ -840,6 +848,14 @@ def get_mistral5_mtp_config(text_config: Any) -> Any:
                 "Invalid mtp.dsa draft config: mtp.dsa.sharing is not supported"
             )
         fp8_indexer = bool(dsa.get("fp8_indexer", True))
+        # SM80: Triton has no fp8e4nv below SM 8.9, so the draft head's indexer
+        # stays BF16 like the main model's. The target config's value is deleted
+        # just above and rebuilt from the checkpoint here, so forcing it on the
+        # target config alone never reaches the drafter.
+        import torch as _torch
+
+        if _torch.cuda.is_available() and _torch.cuda.get_device_capability() < (8, 9):
+            fp8_indexer = False
         updates.update(
             {
                 "index_topk": int(dsa["topk"]),
@@ -864,6 +880,8 @@ def get_mistral5_mtp_config(text_config: Any) -> Any:
             updates["dsa_fp8_kv_cache_scale_floor"] = float(
                 dsa["fp8_kv_cache_scale_floor"] or 0.0
             )
+        if not fp8_indexer:  # SM80: keep the drafter's KV cache in step
+            updates["dsa_fp8_kv_cache"] = False
     else:
         for dsa_kv_field in ("dsa_fp8_kv_cache", "dsa_fp8_kv_cache_scale_floor"):
             if hasattr(config, dsa_kv_field):

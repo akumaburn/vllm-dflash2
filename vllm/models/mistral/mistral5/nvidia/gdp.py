@@ -640,6 +640,16 @@ def compute_log_decay(
     return log_decay
 
 
+def _linears_qc(vllm_config):
+    """Quant config for the GDP projections.
+
+    Only an INT8/INT4 linear build quantizes them; the stock MXFP8 path leaves
+    them BF16, as before.
+    """
+    qc = vllm_config.quant_config
+    return qc if getattr(qc, "linears_ct", None) is not None else None
+
+
 class MistralGDPAttention(GatedDeltaNetAttention):
     """Gated DeltaNet with Householder products (Gated DeltaProduct)."""
 
@@ -691,7 +701,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             hidden_size,
             [self.q_dim, self.k_dim, self.v_dim, self.output_dim],
             bias=False,
-            quant_config=None,
+            quant_config=_linears_qc(vllm_config),
             prefix=f"{prefix}.wqkv_gate",
         )
         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
@@ -724,7 +734,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             bias=False,
             input_is_parallel=True,
             reduce_results=reduce_results,
-            quant_config=None,
+            quant_config=_linears_qc(vllm_config),
             prefix=f"{prefix}.o_proj",
         )
 

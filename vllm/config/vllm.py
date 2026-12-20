@@ -2332,6 +2332,28 @@ class VllmConfig:
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
+            # SM 8.0: the Mistral 5 sparse-MQA indexer has no DeepGEMM kernel
+            # and runs through vllm.utils.sm80_indexer, which reads a sequence
+            # length on the host to bound its loop. A host sync is not allowed
+            # while a stream is capturing, so FULL capture aborts startup with
+            # "operation not permitted when stream is capturing". PIECEWISE
+            # leaves the indexer in the eager segment.
+            if (
+                self.model_config is not None
+                and getattr(self.model_config.hf_text_config, "model_type", None)
+                == "mistral5"
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+                and current_platform.is_cuda()
+                and torch.cuda.get_device_capability() < (8, 9)
+            ):
+                logger.warning_once(
+                    "Mistral 5 on SM 8.0 runs its sparse-MQA indexer on the "
+                    "host-synchronising fallback path, which cannot be captured. "
+                    "Overriding cudagraph_mode from %s to PIECEWISE.",
+                    self.compilation_config.cudagraph_mode.name,
+                )
+                self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
             # disable cudagraph when enforce eager execution
             if self.model_config is not None and self.model_config.enforce_eager:
                 logger.info_once("Cudagraph is disabled under eager mode")
